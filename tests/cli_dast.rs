@@ -70,6 +70,14 @@ fn fake_nuclei_sleeping(args: &[String]) {
         return;
     }
     if value_of(args, "-l").is_some() {
+        if let Ok(log) = std::env::var("FAKE_NUCLEI_LOG") {
+            // Record what the scan call got on stdin and in argv, then finish.
+            use std::io::Read;
+            let mut stdin = String::new();
+            let _ = std::io::stdin().read_to_string(&mut stdin);
+            std::fs::write(log, json!({"args": args, "stdin": stdin}).to_string()).unwrap();
+            return;
+        }
         // Actual scan: sleep until killed by the timeout
         std::thread::sleep(std::time::Duration::from_secs(9999));
     }
@@ -80,10 +88,16 @@ fn fake_nuclei_sleeping(args: &[String]) {
 
 fn run_tests() {
     // Register tests manually to keep this file harness = false
-    let tests: &[(&str, fn())] = &[(
-        "test_dast_timeout_stops_nuclei",
-        test_dast_timeout_stops_nuclei,
-    )];
+    let tests: &[(&str, fn())] = &[
+        (
+            "test_dast_timeout_stops_nuclei",
+            test_dast_timeout_stops_nuclei,
+        ),
+        (
+            "test_nuclei_never_reads_targets_from_stdin",
+            test_nuclei_never_reads_targets_from_stdin,
+        ),
+    ];
 
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -215,4 +229,57 @@ fn test_dast_timeout_stops_nuclei() {
 
     // complete must be false
     assert_eq!(run["complete"], false, "run must be incomplete: {run}");
+}
+
+/// nuclei reads targets from a piped stdin unless told not to. A target piped into
+/// `ascent run` (a script, cron or CI pipe) must never reach nuclei, because it has
+/// not passed the scope guard.
+fn test_nuclei_never_reads_targets_from_stdin() {
+    use std::io::Write;
+    let scratch = tmp();
+    let d = scratch.0.clone();
+    let bin = fake_bin(&d);
+
+    let eng_text = "name: stdin-test\nurls: ['http://127.0.0.1:19999/']\nstarts: '2026-01-01T00:00:00Z'\nends: '2030-01-01T00:00:00Z'\n";
+    let eng = d.join("eng.yaml");
+    std::fs::write(&eng, eng_text).unwrap();
+    let log = d.join("nuclei-call.json");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ascent"))
+        .args([
+            "run",
+            "--engagement",
+            eng.to_str().unwrap(),
+            "--out",
+            d.join("out").to_str().unwrap(),
+        ])
+        .env("PATH", &bin)
+        .env("FAKE_NUCLEI_LOG", &log)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"http://out-of-scope.example/\n").unwrap();
+    } // dropped: stdin closes, so a nuclei that reads it does not block
+    let o = child.wait_with_output().unwrap();
+
+    let call: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap_or_else(|e| {
+        panic!(
+            "fake nuclei scan call never ran ({e}); stderr: {}",
+            String::from_utf8_lossy(&o.stderr)
+        )
+    }))
+    .unwrap();
+    assert_eq!(call["stdin"], "", "nuclei received ascent's stdin: {call}");
+    assert!(
+        call["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "-no-stdin"),
+        "nuclei scan call lacks -no-stdin: {call}"
+    );
 }

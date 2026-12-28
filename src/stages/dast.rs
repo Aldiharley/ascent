@@ -20,6 +20,8 @@ const STANDARD_TAGS: &str = "tech,misconfig,exposure,headers,cors,cookie,session
 
 /// `-ni`: no interactsh, so no out-of-band traffic to a third-party OAST server.
 /// `-duc`: no update check (no egress beyond the target).
+/// `-no-stdin`: nuclei otherwise adds targets read from a piped stdin to `-l`, and
+/// those never passed the scope guard (`ascent run` under a script, cron or CI pipe).
 /// `-nmhe`: never skip a host after `-max-host-error` errors. nuclei skips it silently
 /// (nothing printed under `-silent`), so a handful of failing templates would lose
 /// every later check against an in-scope host without a trace.
@@ -37,6 +39,7 @@ pub fn common_nuclei_args() -> Vec<String> {
         "10",
         "-ni",
         "-duc",
+        "-no-stdin",
         "-nmhe",
         "-pt",
         "http",
@@ -1731,6 +1734,28 @@ mod tests {
         let a = nuclei_passes(DastProfile::Active);
         assert_eq!(etags_of(&a[0]), "dos,brute-force,default-login,fuzz");
         assert_eq!(etags_of(&a[1]), "dos,brute-force,default-login");
+    }
+
+    #[test]
+    fn nuclei_never_reads_targets_from_stdin() {
+        // nuclei reads targets from a piped stdin by default; those would bypass the
+        // scope guard, so every scan call of every profile disables it.
+        for prof in [
+            DastProfile::Passive,
+            DastProfile::Standard,
+            DastProfile::Active,
+        ] {
+            let f = Fake::new();
+            let mut e = eng();
+            e.dast.profile = prof;
+            run_dast(&e, &f, None, true, 7200, None).unwrap();
+            let calls = f.calls.borrow();
+            let scans: Vec<_> = calls.iter().filter(|c| c.0 == "nuclei").collect();
+            assert!(!scans.is_empty(), "{prof:?}");
+            for c in scans {
+                assert!(c.1.contains(&"-no-stdin".to_string()), "{prof:?} {:?}", c.1);
+            }
+        }
     }
 
     #[test]
