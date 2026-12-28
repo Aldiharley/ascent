@@ -184,8 +184,11 @@ pub fn scan_rows_with_deadline(
     }
 
     // Spawn nuclei directly so we can kill it on timeout.
+    // stdin is null, as `Command::output()` sets it on the runner path: an inherited
+    // stdin would hand nuclei targets that never passed the scope guard.
     let mut child = std::process::Command::new("nuclei")
         .args(&full_args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -216,10 +219,7 @@ pub fn scan_rows_with_deadline(
         let reader = std::io::BufReader::new(child_stderr);
         let mut last = String::new();
         for line in reader.lines().map_while(Result::ok) {
-            let scrubbed = match &secret_owned {
-                Some(v) if !v.is_empty() => line.replace(v.as_str(), "***"),
-                _ => line,
-            };
+            let scrubbed = super::dast::scrub_text(&line, secret_owned.as_deref());
             eprintln!("{scrubbed}");
             last = scrubbed;
         }
